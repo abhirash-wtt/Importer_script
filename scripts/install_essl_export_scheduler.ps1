@@ -1,14 +1,24 @@
 # Register daily Task Scheduler job for eSSL -> Excel export (pywinauto).
 #
-# Default: every day at 11:50 (11:50 AM) and 23:50 (11:50 PM)
+# Default: 4 runs per day. Each run saves Excel only.
+# The importer task runs 5 minutes later and only uploads.
+#
+#   Each run exports yesterday+today (ESSL_EXPORT_WINDOW_DAYS=2 in .env).
+#   A later run sends the same days again; the API upserts, so a punch that
+#   landed just after one save is included in the next save.
+#
+#     10:50  → punches from 00:00 through the morning (send at 10:55)
+#     15:55  → punches from 10:56 through 15:55 (send at 16:00)
+#     19:55  → punches from 15:56 through 19:55 (send at 20:00)
+#     23:55  → punches from 19:56 through 23:55 (send at 00:00)
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1 -Unregister
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1 -DailyTimes 11:50,23:50
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1 -DailyTimes 10:50,15:55,19:55,23:55
 
 param(
     [string]$TaskName = "DDO-eSSL-Export",
-    [string[]]$DailyTimes = @("11:50", "23:50"),
+    [string[]]$DailyTimes = @("10:50", "15:55", "19:55", "23:55"),
     # Legacy single-time alias (if set, overrides DailyTimes to one value)
     [string]$At = "",
     [switch]$Unregister,
@@ -74,8 +84,8 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-$timesLabel = $DailyTimes -join " and "
-$description = "Export attendance Excel from eSSL eTimeTrackLite into D:\Attendance daily at $timesLabel — 11:50 AM and 11:50 PM (catches up after a missed start)."
+$timesLabel = $DailyTimes -join ", "
+$description = "Export attendance Excel from eSSL eTimeTrackLite into D:\Attendance at $timesLabel. Saves only. The importer runs 5 minutes later and only uploads. 4 daily runs: 10:50 (00:00-10:55), 15:55 (10:56-15:55), 19:55 (15:56-19:55), 23:55 (19:56-23:55). Each export is still yesterday+today so the next run refreshes punches that landed after the previous save."
 
 Register-ScheduledTask `
     -TaskName $TaskName `
@@ -86,9 +96,10 @@ Register-ScheduledTask `
     -Description $description `
     -Force | Out-Null
 
-Write-Host "Registered $TaskName daily at $timesLabel (export only)"
+Write-Host "Registered $TaskName at: $timesLabel (export only)"
 Write-Host "  action: $Python $argsList"
-Write-Host "  dates: From=To=today (local PC date); override with ESSL_REPORT_DATE=YYYY-MM-DD"
+Write-Host "  dates: From=(today-ESSL_EXPORT_WINDOW_DAYS+1) To=today (rolling window)"
+Write-Host "  override: ESSL_REPORT_DATE=YYYY-MM-DD pins the end date; ESSL_EXPORT_WINDOW_DAYS=N sets window size"
 Write-Host "Run once now:"
 Write-Host "  python scripts\essl_export.py --login-only"
 Write-Host "  python scripts\essl_export.py --select-only"

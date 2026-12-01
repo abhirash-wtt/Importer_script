@@ -1268,14 +1268,11 @@ def _format_essl_date(day) -> str:
 
 def report_export_date(from_date=None):
     """
-    Calendar day used for From Date = To Date on the eSSL filter.
-
-    Agreed office policy: use **today** (local PC date) for both the 1 AM and
-    1 PM runs so the API gets the current day's punches (1 PM upserts over 1 AM).
+    Calendar day used as the **To Date** (anchor/end date) on the eSSL filter.
 
     Overrides (edge cases / testing):
       - Explicit ``from_date`` argument
-      - Env ``ESSL_REPORT_DATE=YYYY-MM-DD`` (single day, From=To)
+      - Env ``ESSL_REPORT_DATE=YYYY-MM-DD`` (pins the end date to a specific day)
     """
     override = (os.getenv("ESSL_REPORT_DATE") or "").strip()
     if override:
@@ -1287,6 +1284,79 @@ def report_export_date(from_date=None):
                 override,
             )
     return from_date or datetime.now().date()
+
+
+def report_date_range(to_date=None):
+    """
+    Return ``(from_day, to_day)`` for the eSSL report filter.
+
+    **Why a rolling window instead of a single date?**
+
+    The office runs two shifts:
+      - General Shift  : 10:00 AM – 07:00 PM  (fully within one calendar date)
+      - Second Shift   : 02:30 PM – 12:00 AM  (OUT punch falls on the *next* calendar date)
+
+    When the script ran only twice a day (11 AM and 11 PM) with From=To=today:
+      - The 11 PM run saw the second-shift IN punch but no OUT punch yet.
+      - The next morning's run exported a *new* date, so yesterday's OUT punch
+        (recorded after midnight) was never fetched again.
+
+    With a rolling window (From = today − ESSL_EXPORT_WINDOW_DAYS + 1, To = today):
+      - Every run re-fetches yesterday **and** today.
+      - The 10:50 run is the first one that can see both the second-shift
+        IN punch (from yesterday) *and* the OUT punch (which landed after midnight
+        on today's date in eSSL).
+      - Because the DDO++ API uses UPSERT semantics, re-sending already-imported
+        rows simply refreshes them — no duplicates are created.
+
+    Configuration
+    -------------
+    ``ESSL_EXPORT_WINDOW_DAYS`` (default: 2)
+        Number of calendar days covered by each export.
+        1 → today only (original single-day behaviour)
+        2 → yesterday + today  ← recommended
+
+    ``ESSL_REPORT_DATE``
+        If set, overrides the *to_date* anchor.  The window still applies
+        (e.g. ESSL_REPORT_DATE=2026-11-25 with WINDOW=2 gives Nov 24–25).
+
+    Month-boundary guard
+    --------------------
+    The monthly-basic report cannot span two calendar months (the Excel
+    header row only carries the inferred month name from the file name).
+    If the computed from_day falls in the previous month it is automatically
+    clamped to the 1st of the current month.  This keeps the lookback safe
+    at all month boundaries without requiring a report-type change.
+    """
+    to_day = report_export_date(to_date)
+
+    try:
+        window = max(1, int((os.getenv("ESSL_EXPORT_WINDOW_DAYS") or "2").strip()))
+    except ValueError:
+        LOGGER.warning("Invalid ESSL_EXPORT_WINDOW_DAYS; defaulting to 2")
+        window = 2
+
+    from_day = to_day - timedelta(days=window - 1)
+
+    # Month-boundary guard: the monthly-basic report cannot straddle two months.
+    if from_day.month != to_day.month or from_day.year != to_day.year:
+        from_day = to_day.replace(day=1)
+        LOGGER.info(
+            "Month-boundary guard: from_day clamped to %s (start of current month)",
+            from_day,
+        )
+
+    if from_day != to_day:
+        LOGGER.info(
+            "Rolling export window: %s days → From=%s To=%s",
+            window,
+            from_day,
+            to_day,
+        )
+    else:
+        LOGGER.info("Single-day export window: From=To=%s", to_day)
+
+    return from_day, to_day
 
 
 def previous_weekday(from_date=None):
@@ -1580,7 +1650,10 @@ def generate_report(main, report: str | None = None, timeout: float = 30.0) -> N
     if report in ("monthly-basic", "monthly", "monthly_basic"):
         select_monthly_basic_work_duration(win)
         time.sleep(0.3)
-        set_report_date_range(win)  # From=To=today (1 AM & 1 PM runs)
+        # Use the rolling window (yesterday + today) so a later run refreshes
+        # punches that landed after the previous save, including a cross-midnight OUT.
+        from_day, to_day = report_date_range()
+        set_report_date_range(win, from_day=from_day, to_day=to_day)
         time.sleep(0.3)
         select_walking_tree_company(win)
         time.sleep(0.3)

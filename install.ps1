@@ -1,4 +1,4 @@
-# DDO++ Attendance Agent - full office install package (Python only).
+﻿# DDO++ Attendance Agent - full office install package (Python only).
 #
 # Double-click Setup.bat, or:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -10,7 +10,15 @@
 #   4. pip installs packages listed in README.md (```pip-requirements)
 #   5. Creates ATTENDANCE_DIR drop folder
 #   6. Opens Notepad for LOCATION_CODE + token when needed
-#   7. Registers Task Scheduler jobs (eSSL 11:50+23:50, importer 12:00+00:00 daily)
+#   7. Registers Task Scheduler jobs — 4 runs per day:
+#        Export (save Excel only) 10:50 / 15:55 / 19:55 / 23:55  (DDO-eSSL-Export)
+#        Import (upload only)     10:55 / 16:00 / 20:00 / 00:00  (DDO-Attendance-Importer)
+#      The importer starts 5 minutes after each save.
+#      Punch windows those saves are meant to cover:
+#        10:50 → 00:00-10:55, 15:55 → 10:56-15:55,
+#        19:55 → 15:56-19:55, 23:55 → 19:56-23:55.
+#      Each export is still yesterday+today (ESSL_EXPORT_WINDOW_DAYS=2), so the
+#      next run refreshes punches that landed after the previous save.
 #   8. Adds Start Menu shortcuts
 #
 # Options:
@@ -296,12 +304,17 @@ if (-not $SkipEnvEdit -and ($createdEnv -or $tokenMissing -or -not $locationOk))
 
 # --- 7. Schedulers ---
 if (-not $SkipSchedulers) {
-    Write-Step "7/8 Registering Windows Task Scheduler jobs (eSSL 11:50+23:50, importer 12:00+00:00 daily)"
+    Write-Step "7/8 Registering Windows Task Scheduler jobs (4 runs/day — save, then upload 5 min later)"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "scripts\install_daily_scheduler.ps1")
     if ($LASTEXITCODE -ne 0) { throw "Failed to register DDO-Attendance-Importer" }
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "scripts\install_essl_export_scheduler.ps1")
     if ($LASTEXITCODE -ne 0) { throw "Failed to register DDO-eSSL-Export" }
-    Write-Host "Registered: DDO-eSSL-Export (11:50 & 23:50) + DDO-Attendance-Importer (12:00 & 00:00) daily"
+    Write-Host ""
+    Write-Host "Registered task schedule:" -ForegroundColor Cyan
+    Write-Host "  DDO-eSSL-Export      : 10:50  15:55  19:55  23:55  (save Excel only)"
+    Write-Host "  DDO-Attendance-Import: 10:55  16:00  20:00  00:00  (upload only, 5 min later)"
+    Write-Host "  Punch windows: 00:00-10:55, 10:56-15:55, 15:56-19:55, 19:56-23:55."
+    Write-Host "  Each export is still yesterday + today, so the next run refreshes late punches."
 } else {
     Write-Step "7/8 Skipped Task Scheduler registration (-SkipSchedulers)"
 }

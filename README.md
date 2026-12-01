@@ -79,8 +79,8 @@ DDO_API_TOKEN=
 
 DDO_API_TIMEOUT_SECONDS=30
 DDO_API_MAX_RETRIES=3
-# POST at most 50 attendance rows per request, with a pause between chunks.
-DDO_API_CHUNK_SIZE=50
+# POST at most 100 attendance rows per request, with a pause between chunks.
+DDO_API_CHUNK_SIZE=100
 DDO_API_CHUNK_DELAY_SECONDS=2
 
 # If this PC hits SSL CERTIFICATE_VERIFY_FAILED (corporate proxy / self-signed chain):
@@ -113,6 +113,12 @@ ARCHIVE_KEEP=15
 # ESSL_COMPANY=WalkingTree
 # Max seconds to wait for device download; on timeout or "Unable to connect" it continues to the report
 # ESSL_DOWNLOAD_TIMEOUT=300
+
+# Rolling export window — number of calendar days each eSSL run covers.
+# 2 = yesterday + today (recommended): the next scheduled run re-fetches the
+# same days, so a punch that landed just after one save is upserted later.
+# 1 = today only (original single-day behaviour).
+# ESSL_EXPORT_WINDOW_DAYS=2
 ```
 
 ---
@@ -146,10 +152,18 @@ That install package will:
 5. Verify packages import  
 6. Create the attendance drop folder (`D:\Attendance` by default)  
 7. Open Notepad so you can set `LOCATION_CODE` and the API token  
-8. **Register both Task Scheduler jobs** (every day):
-   - `DDO-eSSL-Export` at **11:50** (11:50 AM) and **23:50** (11:50 PM): export from eSSL only
-   - `DDO-Attendance-Importer` at **12:00** (noon) and **00:00** (midnight): upload whatever Excel is in the drop folder
-   - If the PC was off at the scheduled time (power cut), both jobs run as soon as the PC is back and logged in. The importer first waits (up to 30 min) while `DDO-eSSL-Export` is running or has not yet run for its latest slot, so it never uploads before the new file exists.
+8. **Register both Task Scheduler jobs** — 4 runs per day. Export only saves the Excel. Five minutes later the importer only uploads it.
+
+   | Export (`DDO-eSSL-Export`) | Import (`DDO-Attendance-Importer`) | Punches this save is meant to include |
+   |----------------------------|------------------------------------|----------------------------------------|
+   | **10:50 AM** | **10:55 AM** | 12:00 AM – 10:55 AM |
+   | **03:55 PM** | **04:00 PM** | 10:56 AM – 03:55 PM |
+   | **07:55 PM** | **08:00 PM** | 03:56 PM – 07:55 PM |
+   | **11:55 PM** | **12:00 AM** | 07:56 PM – 11:55 PM |
+
+   - eSSL cannot export a punch-time slice. Each save is still **yesterday + today** (`ESSL_EXPORT_WINDOW_DAYS=2`). The API upserts, so the next run refreshes a punch that happened a few minutes after the previous save.
+   - A punch after 11:55 PM is on the next calendar day in eSSL, or it waits for the next morning’s 10:50 save of yesterday. On the 1st of a month the morning save does not include the last day of the previous month.
+   - If the PC was off at a scheduled time (power cut), both jobs run as soon as the PC is back and logged in. The importer first waits (up to 30 min) while `DDO-eSSL-Export` is running or has not yet run for its latest slot, so it never uploads before the new file exists.
 9. Add **Start Menu** shortcuts under `DDO++ Attendance Agent`, plus a **`Run Attendance Now`** button on the Desktop
 
 Skip scheduler registration if you only want packages/config:
@@ -233,7 +247,9 @@ python scripts\importer_script.py --location NOIDA "C:\path\to\report.xls"
 On **Monthly Status Report** filter dialog, before Generate:
 
 1. Report Type = **Basic Work Duration**
-2. **From Date** = **To Date** = **today** (local PC date; both the 11:50 AM and 11:50 PM runs use the same calendar day so the evening run upserts and refreshes the morning punches)
+2. **From Date** = **yesterday**, **To Date** = **today**  
+   (2-day rolling window so cross-midnight second-shift punch-outs are always captured;  
+   use the same date for both only if you are exporting a specific historical day)
 3. Tick **Filter Company**
 4. Click **Deselect All**
 5. Click **WalkingTree** only
@@ -249,7 +265,11 @@ Filtering to Walking Tree keeps the file smaller and avoids API payload limits.
 
 ### Export from eSSL, then import (automated)
 
-Default report is **Monthly Status → Basic Work Duration**, with **From=To=today**, **Filter Company → WalkingTree**, then Generate. Previous Excel of the same name is moved to `ATTENDANCE_DIR\previous\` before save (and Confirm Save As → Yes is clicked if Windows still asks). Optional override: `ESSL_REPORT_DATE=YYYY-MM-DD` in `.env`.
+Default report is **Monthly Status → Basic Work Duration**, with **From = yesterday, To = today** (`ESSL_EXPORT_WINDOW_DAYS=2`), **Filter Company → WalkingTree**, then Generate. Previous Excel of the same name is moved to `ATTENDANCE_DIR\previous\` before save (and Confirm Save As → Yes is clicked if Windows still asks).
+
+Optional overrides in `.env`:
+- `ESSL_REPORT_DATE=YYYY-MM-DD` — pins the *To Date* to a specific day (From is still computed from the window)
+- `ESSL_EXPORT_WINDOW_DAYS=1` — reverts to single-day export (old behaviour)
 
 Full flow (device sync + monthly basic export + save to `D:\Attendance` + logout + Close):
 
@@ -303,16 +323,23 @@ It refuses to start if a scheduled run is already in progress. Don't touch the m
 
 ### Schedule (optional)
 
-Importer (default **daily** at **12:00** noon and **00:00** midnight; catches up after a missed start and waits for the export first):
+(Re-)register the 4-run schedule:
 
 ```powershell
+# eSSL export — saves Excel at 10:50, 15:55, 19:55, 23:55
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1
+
+# Importer — uploads only, 5 min later: 10:55, 16:00, 20:00, 00:00
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_daily_scheduler.ps1
 ```
 
-eSSL export only (default **daily** at **11:50** AM and **23:50** (11:50 PM), catches up after a missed start; session logged on + unlocked; monitor may be off):
+Both jobs catch up after a missed start (power cut / PC off). The importer always waits for `DDO-eSSL-Export` to finish before uploading.
+
+Use custom times if needed:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_essl_export_scheduler.ps1 -DailyTimes 10:50,15:55,19:55,23:55
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_daily_scheduler.ps1       -DailyTimes 10:55,16:00,20:00,00:00
 ```
 
 Unregister:
@@ -336,7 +363,7 @@ After a scheduled run, check:
 2. Utilities → Device Management → select **LGF OUT / LGF IN / UGF OUT** (skip **USB** and **UGF IN 1**) → Start Download → wait  
 3. Close dialogs until the main window is plain  
 4. Attendance Reports → Monthly Reports → Monthly Status → **Report Type = Basic Work Duration**  
-   then set **From Date = To Date = today** (local date; override with `ESSL_REPORT_DATE`)
+   then set **From Date = yesterday, To Date = today** (rolling 2-day window; controlled by `ESSL_EXPORT_WINDOW_DAYS`; override end date with `ESSL_REPORT_DATE`)  
    then **Filter Company → Deselect All → WalkingTree → tick Recalculate Attendance → Generate**  
 5. Export Excel into `ATTENDANCE_DIR` as `{Month} {Location}.xls` (previous file is moved to `ATTENDANCE_DIR\previous\`)  
 6. Close dialogs → Log Off (3rd toolbar icon) → Close on login dialog  
